@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.KneeEXO" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#101612</item>
+        <item name="android:colorAccent">#D5F792</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+</resources>

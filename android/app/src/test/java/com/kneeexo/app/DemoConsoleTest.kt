@@ -1,0 +1,90 @@
+package com.kneeexo.app
+
+import com.kneeexo.app.core.Ecp
+import org.junit.Assert.*
+import org.junit.Test
+
+class DemoConsoleTest {
+    @Test fun candidateConfirmationAndEffectiveRevisionAreDifferent() {
+        val demo = DemoConsole()
+        val initial = demo.snapshot(1_000)
+        assertTrue(initial.demo)
+        assertEquals(RuntimeState.STANDBY, initial.runtime)
+        val revision = initial.revision
+        demo.open(DemoScene.WAIT_STAND, 1_100)
+        assertEquals(0, demo.snapshot(1_100).calibration!!.leftCycles)
+        demo.open(DemoScene.COLLECT, 1_200)
+        assertTrue(demo.snapshot(1_200).calibration!!.leftCycles > 0)
+        demo.open(DemoScene.READY, 2_000)
+        val ready = demo.snapshot(2_000)
+        assertEquals(DemoScene.READY, ready.calibration!!.stage)
+        assertNotNull(ready.calibration.candidate)
+        assertFalse(ready.calibration.applied)
+        demo.open(DemoScene.CONFIRMED, 3_000)
+        val confirmed = demo.snapshot(3_000)
+        assertEquals(DemoScene.CONFIRMED, confirmed.calibration!!.stage)
+        assertFalse(confirmed.calibration.applied)
+        assertEquals(revision, confirmed.revision)
+        demo.open(DemoScene.ACTIVE, 4_000)
+        val active = demo.snapshot(4_000)
+        assertEquals(DemoScene.ACTIVE, active.calibration!!.stage)
+        assertTrue(active.calibration.applied)
+        assertNotEquals(revision, active.revision)
+        assertTrue(active.configs.values.all { it.revision == active.revision })
+    }
+
+    @Test fun switchAndReconnectClearScopedDataBeforeRepopulating() {
+        val demo = DemoConsole()
+        demo.open(DemoScene.READY, 1_000)
+        val a = demo.snapshot(1_000)
+        demo.select(a.peers.last(), 1_100)
+        val switching = demo.snapshot(1_200)
+        assertEquals(LinkPhase.CONNECTING, switching.phase)
+        assertNotEquals(a.session, switching.session)
+        assertNotEquals(a.selected, switching.selected)
+        assertTrue(switching.configs.isEmpty())
+        assertTrue(switching.frames.isEmpty())
+        assertNull(switching.calibration)
+        val b = demo.snapshot(3_000)
+        assertEquals(LinkPhase.CONNECTED, b.phase)
+        assertNotEquals(a.revision, b.revision)
+        assertNull(b.calibration)
+        demo.open(DemoScene.RECONNECTING, 3_100)
+        assertEquals(LinkPhase.RETRYING, demo.snapshot(3_200).phase)
+        assertTrue(demo.snapshot(3_200).frames.isEmpty())
+        val restoredB = demo.snapshot(5_000)
+        assertEquals(b.selected, restoredB.selected)
+        assertEquals(b.revision, restoredB.revision)
+        assertNull(restoredB.calibration)
+        demo.select(a.peers.first(), 5_100)
+        assertEquals(a.revision, demo.snapshot(7_000).revision)
+        assertNull(demo.snapshot(7_000).calibration)
+    }
+
+    @Test fun staleLegacyFailedAndFaultDoNotImplyTheSameThing() {
+        val demo = DemoConsole()
+        demo.open(DemoScene.STALE, 1_000)
+        val stale = demo.snapshot(1_000)
+        assertEquals(LinkPhase.CONNECTED, stale.phase)
+        assertFalse(stale.telemetryFresh)
+        assertTrue(stale.systemDiagnosticsFresh)
+        assertFalse(stale.systemStatusFresh)
+        assertEquals(setOf(Ecp.SYSTEM), stale.frames.keys)
+        assertTrue(stale.configs.isEmpty())
+        demo.open(DemoScene.LEGACY, 2_000)
+        val legacy = demo.snapshot(2_000)
+        assertTrue(legacy.telemetryFresh)
+        assertNull(legacy.runtime)
+        assertNull(legacy.calibration)
+        demo.open(DemoScene.FAILED, 3_000)
+        val failed = demo.snapshot(3_000)
+        assertEquals(RuntimeState.STANDBY, failed.runtime)
+        assertNotNull(failed.calibration!!.reason)
+        assertFalse(failed.calibration.applied)
+        demo.open(DemoScene.FAULT, 4_000)
+        val fault = demo.snapshot(4_000)
+        assertEquals(RuntimeState.FAULT, fault.runtime)
+        assertFalse(fault.frames.getValue(Ecp.ASSIST).assistEnabled)
+        assertTrue(fault.frames.getValue(Ecp.SYSTEM).faultMask != 0)
+    }
+}

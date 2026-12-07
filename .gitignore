@@ -1,0 +1,21 @@
+# Local handoff and delivery: firmware, original assets, captures, APK and screenshots.
+/KneeEXO_Android_Agent_Handoff/
+/KneeEXO_Android_Agent_Handoff.zip
+/inform.md
+
+# Gradle, IDE and machine-specific Android files.
+.gradle/
+.kotlin/
+**/build/
+local.properties
+.idea/
+*.iml
+.cxx/
+.externalNativeBuild/
+.DS_Store
+
+# Binaries and signing files are not versioned.
+*.apk
+*.aab
+*.jks
+*.keystore
