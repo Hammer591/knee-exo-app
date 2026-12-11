@@ -3,8 +3,10 @@ package com.kneeexo.app.ui
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -12,12 +14,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.kneeexo.app.ConsoleActions
 import com.kneeexo.app.ConsoleState
 import com.kneeexo.app.core.Ecp
 import com.kneeexo.app.core.Frame
+import com.kneeexo.app.core.RuntimeControl
 import java.util.Locale
 
 private data class Field(val index: Int, val label: String, val unit: String, val decimals: Int = 2)
@@ -119,27 +123,34 @@ internal fun ConfigScreen(state: ConsoleState, actions: ConsoleActions) {
     val coherent = live && state.configReady && state.revision != null &&
         ascent?.revision == state.revision && descent?.revision == state.revision
     val config = state.configs[selected]
-    PageTitle("03 / 配置快照", "只读配置", "核对上升、下降两组参数是否与当前活动版本同步。")
+    val editMask = if (coherent) RuntimeControl.usableMask(state.controlCapabilities, config) else 0
+    // Intentionally not saveable: never carry a draft into another link, device, revision, or transaction outcome.
+    var drafts by remember(state.demo, state.session, state.selected?.address, state.revision, state.controlReadEpoch, selected) {
+        mutableStateOf(emptyMap<Int, String>())
+    }
+    val edit = RuntimeControl.validate(config, editMask, drafts)
+    PageTitle("03 / 配置快照", "助力参数", "同一版本的上升、下降配置，双腿共用。台架更改仅本次上电有效。")
     Panel {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Index("版本校验", Teal)
                 SectionTitle(if (coherent) "两组版本已匹配" else "两组版本未确认")
             }
-            Badge("只读", Lime, mark = false)
+            Badge(if (editMask == 0) "只读" else "可预览", Lime, mark = false)
         }
         DataRow("活动版本", revision(state.revision), numeric = true)
         DataRow("上升读回版本", revision(ascent?.revision), numeric = true)
         DataRow("下降读回版本", revision(descent?.revision), numeric = true)
         Small(when {
-            coherent -> "上升与下降来自同一活动版本；应用不会改写设备参数。"
+            coherent -> "上升与下降来自同一活动版本。"
             !state.dataMode -> "连接设备后可读取两组配置。"
             !live -> "遥测不可用，暂不显示配置值。"
             !state.configReady -> "设备尚未报告同版本配置可读，请稍候。"
             ascent == null || descent == null -> "等待两组配置读回，版本匹配后显示参数。"
             else -> "读回版本不一致，请等待活动版本稳定后刷新。"
         }, if (coherent) Muted else Amber)
-        SecondaryAction("刷新配置", actions::refresh, Modifier.fillMaxWidth(), enabled = state.linked)
+        state.controlMessage?.let { Small(it, if (state.controlBusy) Amber else Teal) }
+        SecondaryAction("刷新配置", actions::refresh, Modifier.fillMaxWidth(), enabled = state.linked && !state.controlBusy)
     }
     Segments(listOf(Ecp.ASCENT to "上升参数", Ecp.DESCENT to "下降参数"), selected) { selected = it }
     Panel {
@@ -154,8 +165,27 @@ internal fun ConfigScreen(state: ConsoleState, actions: ConsoleActions) {
                 else -> "无效"
             }
             ValueRow(field, value, absent)
+            if (value != null && editMask and (1 shl field.index) != 0) {
+                val proposed = drafts[field.index] ?: value.toString()
+                OutlinedTextField(
+                    value = proposed, onValueChange = { if (it.length <= 16) drafts = drafts + (field.index to it) },
+                    modifier = Modifier.fillMaxWidth(), label = { Text("新${field.label}（归一化相位）") },
+                    supportingText = { Text(edit.errors[field.index] ?: "当前 $value → 新值 $proposed") },
+                    isError = field.index in edit.errors, singleLine = true, enabled = !state.controlBusy,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii),
+                )
+            }
         }
         Small("增益无量纲；窗口起点、终点与退出宽度均使用归一化相位。")
+        if (editMask != 0) {
+            Small("台架规则：−0.08 < 起点 < 0.15；0.24 < 终点 < 0.48。")
+            edit.combinedError?.let { Small(it, Coral) }
+            if (!state.canSubmitConfig) Small("提交需要新鲜、无保护告警的确认 Idle，并且没有未决操作。", Amber)
+            PrimaryAction(if (state.demo) "模拟提交并回读" else "提交并回读确认", {
+                state.revision?.let { actions.submitConfig(state.session, it, state.controlReadEpoch, selected, drafts) }
+            }, Modifier.fillMaxWidth(), state.canSubmitConfig && edit.patch != null)
+            if (drafts.isNotEmpty()) SecondaryAction("清除预览", { drafts = emptyMap() }, Modifier.fillMaxWidth(), !state.controlBusy)
+        } else Small(if (selected == Ecp.DESCENT) "下降刚度固定为 0；当前规则未批准下降字段写入。" else "设备未声明此组的兼容写入权限。")
     }
     Panel {
         SectionTitle("设备报告的能力")
@@ -163,7 +193,7 @@ internal fun ConfigScreen(state: ConsoleState, actions: ConsoleActions) {
         DataRow("写入掩码", config?.writableMask?.let { hex(it) } ?: "—", numeric = true)
         DataRow("协议权限", config?.permissions?.let { hex(it) } ?: "—", numeric = true)
         DataRow("左右差异", when (config?.mismatch) { true -> "有差异，返回左侧"; false -> "未报告差异"; null -> "—" })
-        Small("此处为固件元数据。即使固件报告支持写入，应用仍为只读。")
+        Small("只有独立真实控制能力、规则与字段掩码同时匹配时，才开放台架写入。旧固件的模拟掩码不授权。")
     }
 }
 
@@ -260,6 +290,23 @@ private fun SystemDiagnostics(state: ConsoleState, actions: ConsoleActions) {
         DataRow("STM32 内嵌状态", if (stmFresh) "有效" else "不可用", if (stmFresh) Teal else Amber)
         SecondaryAction("刷新系统快照", actions::refresh, Modifier.fillMaxWidth(), enabled = state.linked)
     }
+    if (!state.demo) {
+        Panel {
+            SectionTitle("母线电压")
+            val power = state.power
+            val voltage = power?.millivolts
+            DataRow("VBUS", voltage?.let { "%.3f V".format(Locale.ROOT, it / 1000.0) } ?: "—",
+                if (power?.undervoltageLatched == true) Coral else White, numeric = voltage != null)
+            when {
+                !state.linked -> Small("连接设备后读取母线电压。", Muted)
+                !state.powerSupported -> Small("当前固件没有提供 Power Status。", Muted)
+                power?.undervoltageLatched == true -> Small("STM32 欠压故障已锁存。", Coral)
+                power?.frameFresh != true -> Small("等待新鲜的 STM32 电源状态。", Amber)
+                voltage == null -> Small("STM32 电压读数无效。", Amber)
+                else -> Small("STM32 电压读数有效。", Teal)
+            }
+        }
+    }
     Panel {
         Index("网关计数", Teal)
         SectionTitle("ESP32 收发统计")
@@ -288,15 +335,22 @@ private fun SystemDiagnostics(state: ConsoleState, actions: ConsoleActions) {
         SectionTitle("STM32 内嵌状态")
         StatusFields(embedded, embedded = true)
     }
-    BitTable("故障位", FaultBits, telemetry?.faultMask, embedded?.systemFaultMask, fault = true)
+    val faultBits = if (state.powerSupported) FaultBits.toMutableList().apply {
+        this[11] = "STM32 母线欠压锁存"
+        this[12] = "保留"
+    } else FaultBits
+    BitTable("故障位", faultBits, telemetry?.faultMask, embedded?.systemFaultMask,
+        fault = true, powerSupported = state.powerSupported)
     BitTable("数据有效位", ValidBits, telemetry?.validMask, embedded?.systemValidMask, fault = false)
 }
 
 @Composable
-private fun BitTable(title: String, bits: List<String>, live: Int?, embedded: Int?, fault: Boolean) {
+private fun BitTable(title: String, bits: List<String>, live: Int?, embedded: Int?, fault: Boolean,
+                     powerSupported: Boolean = false) {
     Panel {
         SectionTitle(title)
-        if (fault) Small("位 11、12 可表示正常助力抑制，不必然是硬件故障。")
+        if (fault && powerSupported) Small("位 11 由 STM32 报告母线欠压。")
+        else if (fault) Small("位 11、12 可表示正常助力抑制，不必然是硬件故障。")
         else Small("位 12–15 为保留位，ECP-V1 规定为 0。")
         Row(Modifier.fillMaxWidth().background(SurfaceRaised, RoundedCornerShape(8.dp)).padding(vertical = 8.dp, horizontal = 6.dp),
             horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {

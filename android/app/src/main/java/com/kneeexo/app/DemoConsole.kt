@@ -1,6 +1,10 @@
 package com.kneeexo.app
 
+import com.kneeexo.app.core.ControlCapabilities
+import com.kneeexo.app.core.DeviceMode
 import com.kneeexo.app.core.Ecp
+import com.kneeexo.app.core.RuntimeControl
+import com.kneeexo.app.core.WindowPatch
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.sin
@@ -20,8 +24,44 @@ internal class DemoConsole {
     private var transitionAt: Long? = null
     private var lastRuntime: RuntimeState = RuntimeState.STANDBY
     private var scanUntil: Long? = null
+    private var modeOverride: Int? = null
+    private var pendingMode: Int? = null
+    private var pendingPatch: WindowPatch? = null
+    private var completeAt = 0L
+    private var editEpoch = 0L
+    private var controlText: String? = null
+    private val deviceWindows = mutableMapOf<String, WindowPatch>()
+
+    private fun clearControl() {
+        modeOverride = null
+        pendingMode = null
+        pendingPatch = null
+        controlText = null
+        editEpoch++
+    }
+
+    fun requestMode(session: Long, target: Int, now: Long) {
+        val state = snapshot(now)
+        if (session != generation || !(target == RuntimeControl.ASSIST && state.canRequestAssist ||
+            target == RuntimeControl.IDLE && state.canRequestIdle)) return
+        pendingMode = target
+        completeAt = now + 650L
+        controlText = "演示 · 正在等待模拟确认…"
+    }
+
+    fun submitConfig(session: Long, revision: Long, readEpoch: Long, profile: Int, fields: Map<Int, String>, now: Long) {
+        val state = snapshot(now)
+        if (session != generation || readEpoch != editEpoch || revision != state.revision || !state.canSubmitConfig) return
+        val config = state.configs[profile]
+        val mask = RuntimeControl.usableMask(state.controlCapabilities, config)
+        pendingPatch = RuntimeControl.validate(config, mask, fields).patch ?: return
+        completeAt = now + 650L
+        controlText = "演示 · 正在模拟 ACK 与两组回读…"
+    }
 
     fun reset() {
+        clearControl()
+        deviceWindows.clear()
         selected = a
         peers = listOf(a, b)
         generation = 1L
@@ -53,6 +93,7 @@ internal class DemoConsole {
     }
 
     fun disconnect() {
+        clearControl()
         ++generation
         phase = LinkPhase.DISCONNECTED
         transitionAt = null
@@ -71,6 +112,7 @@ internal class DemoConsole {
                 startTransition(next, now)
             }
             else -> {
+                clearControl()
                 if (phase != LinkPhase.CONNECTED) ++generation
                 transitionAt = null
                 scene = next
@@ -90,6 +132,7 @@ internal class DemoConsole {
     }
 
     private fun startTransition(which: DemoScene, now: Long) {
+        clearControl()
         ++generation
         scene = which
         if (which == DemoScene.SWITCHED) previous = DemoScene.STANDBY
@@ -116,16 +159,34 @@ internal class DemoConsole {
         }
         val online = phase == LinkPhase.CONNECTED
         val fresh = online && scene != DemoScene.STALE
+        if (fresh && now >= completeAt) {
+            pendingMode?.let {
+                modeOverride = it
+                pendingMode = null
+                controlText = "演示 · 模拟模式已确认"
+            }
+            pendingPatch?.let {
+                deviceWindows[selected.address] = it
+                pendingPatch = null
+                editEpoch++
+                controlText = "演示 · 模拟 ACK 与两组读回一致（未连接设备）"
+            }
+        }
         val alt = selected == b
+        val window = deviceWindows[selected.address]?.takeIf { scene != DemoScene.ACTIVE }
         val revision = when {
             alt -> if (scene == DemoScene.ACTIVE) 0x207CD4B2L else 0x207CD4B1L
             scene == DemoScene.ACTIVE -> 0x76E99A0CL
             else -> 0x76E9990BL
-        }
+        }.let { base -> if (window == null) base else {
+            base xor (window.start.toRawBits().toLong() and 0xffffffffL) xor
+                (java.lang.Integer.rotateLeft(window.end.toRawBits(), 11).toLong() and 0xffffffffL)
+        } }
         val runtime = when {
             !online || scene in listOf(DemoScene.LEGACY, DemoScene.STALE) -> null
             scene == DemoScene.FAULT -> RuntimeState.FAULT
-            scene == DemoScene.ACTIVE -> RuntimeState.ASSISTING
+            modeOverride == RuntimeControl.IDLE -> RuntimeState.STANDBY
+            scene == DemoScene.ACTIVE || modeOverride == RuntimeControl.ASSIST -> RuntimeState.ASSISTING
             scene in listOf(DemoScene.WAIT_STAND, DemoScene.COLLECT, DemoScene.READY, DemoScene.CONFIRMED) -> RuntimeState.CALIBRATING
             else -> RuntimeState.STANDBY
         }
@@ -140,8 +201,17 @@ internal class DemoConsole {
         val frameIds = if (fresh) listOf(1, 2, 3, 4, 7) else if (online) listOf(Ecp.SYSTEM) else emptyList()
         val frames = frameIds.associateWith { id -> checkNotNull(Ecp.decodeFrame(id, wireFrame(id, now, revision, fresh, alt))) }
         val configs = if (fresh) listOf(Ecp.ASCENT, Ecp.DESCENT).associateWith { id ->
-            checkNotNull(Ecp.decodeConfig(id, wireConfig(id, revision, alt)))
+            checkNotNull(Ecp.decodeConfig(id, wireConfig(id, revision, alt, window)))
         } else emptyMap()
+        val capabilities = ControlCapabilities(generation, RuntimeControl.WINDOW_MASK).takeIf { online && scene != DemoScene.LEGACY }
+        val actual = when (runtime) {
+            RuntimeState.STANDBY -> RuntimeControl.IDLE
+            RuntimeState.ASSISTING -> RuntimeControl.ASSIST
+            RuntimeState.CALIBRATING -> 1
+            else -> 255
+        }
+        val isBusy = pendingMode != null || pendingPatch != null
+        val allowed = capabilities != null && fresh && !isBusy && actual != 255
         return ConsoleState(
             phase = phase, scanning = scanUntil != null, peers = peers, selected = selected, mtu = if (online) 247 else 23,
             session = generation, status = status, now = now, telemetryFresh = fresh,
@@ -149,6 +219,13 @@ internal class DemoConsole {
             frames = frames, ages = frames.keys.associateWith { if (it == Ecp.SYSTEM) 90L else 26L },
             configs = configs, configReady = fresh, demo = true, demoScene = scene, runtime = runtime,
             calibration = calibration, logs = logs,
+            modeSupported = capabilities != null,
+            deviceMode = DeviceMode(fresh, fresh && actual != 255 && !isBusy, pendingMode ?: actual, actual, RuntimeControl.OK)
+                .takeIf { capabilities != null },
+            controlCapabilities = capabilities, controlBusy = isBusy, pendingMode = pendingMode,
+            controlMessage = controlText, canRequestAssist = allowed && actual == RuntimeControl.IDLE,
+            canRequestIdle = allowed && actual != RuntimeControl.IDLE,
+            canSubmitConfig = allowed && actual == RuntimeControl.IDLE, controlReadEpoch = editEpoch,
         )
     }
 
@@ -184,14 +261,16 @@ internal class DemoConsole {
         return out.array()
     }
 
-    private fun wireConfig(id: Int, revision: Long, alt: Boolean): ByteArray {
+    private fun wireConfig(id: Int, revision: Long, alt: Boolean, window: WindowPatch?): ByteArray {
         val ascend = id == Ecp.ASCENT
         val out = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
-        out.put(1).put(if (ascend) 2 else 3).put(0xFF.toByte()).put(0).put(1).put(0).put(0).put(0)
+        val writes = ascend && scene != DemoScene.LEGACY
+        out.put(1).put(if (ascend) 2 else 3).put(0xFF.toByte()).put(if (writes) 0x30 else 0)
+            .put(if (writes) 3 else 1).put(0).put(0).put(0)
         out.putInt(revision.toInt())
         val k = if (!ascend) 0f else if (alt) .22f else .20f
-        val start = if (ascend && scene == DemoScene.ACTIVE) .08f else 0f
-        val end = if (!ascend) .50f else if (scene == DemoScene.ACTIVE) .36f else .35f
+        val start = if (ascend && scene == DemoScene.ACTIVE) .08f else if (ascend) window?.start ?: -0.02f else .05f
+        val end = if (!ascend) .56f else if (scene == DemoScene.ACTIVE) .36f else window?.end ?: .35f
         floatArrayOf(k, if (ascend) .006f else .10f, 0f, 1f, start, end, .10f, .08f).forEach(out::putFloat)
         return out.array()
     }

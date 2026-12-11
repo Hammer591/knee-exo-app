@@ -1,6 +1,7 @@
 package com.kneeexo.app
 
 import com.kneeexo.app.core.Ecp
+import com.kneeexo.app.core.RuntimeControl
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -87,4 +88,29 @@ class DemoConsoleTest {
         assertFalse(fault.frames.getValue(Ecp.ASSIST).assistEnabled)
         assertTrue(fault.frames.getValue(Ecp.SYSTEM).faultMask != 0)
     }
+    @Test fun simulatedModeAndEditAreScopedToDeviceAndSession() {
+        val demo = DemoConsole()
+        val initial = demo.snapshot(1_000)
+        assertTrue(initial.canRequestAssist)
+        demo.requestMode(initial.session, RuntimeControl.ASSIST, 1_000)
+        assertEquals(RuntimeControl.ASSIST, demo.snapshot(1_300).pendingMode)
+        assertEquals(RuntimeControl.IDLE, demo.snapshot(1_300).deviceMode!!.actual)
+        val assisting = demo.snapshot(1_700)
+        assertTrue(assisting.deviceMode!!.confirms(RuntimeControl.ASSIST))
+        assertFalse(assisting.canSubmitConfig)
+        demo.requestMode(assisting.session, RuntimeControl.IDLE, 1_700)
+        val idle = demo.snapshot(2_400)
+        demo.submitConfig(idle.session, idle.revision!!, idle.controlReadEpoch, Ecp.ASCENT, mapOf(4 to "-.04"), 2_400)
+        assertTrue(demo.snapshot(2_500).controlBusy)
+        val updated = demo.snapshot(3_100)
+        assertNotEquals(initial.revision, updated.revision)
+        assertEquals(-.04f, updated.configs.getValue(Ecp.ASCENT).validValue(4)!!, 0f)
+        demo.select(idle.peers.last(), 3_100)
+        val b = demo.snapshot(4_400)
+        demo.requestMode(idle.session, RuntimeControl.ASSIST, 4_400)
+        assertFalse(demo.snapshot(5_100).controlBusy)
+        assertNotEquals(updated.session, b.session)
+        assertEquals(-.02f, b.configs.getValue(Ecp.ASCENT).validValue(4)!!, 0f)
+    }
+
 }

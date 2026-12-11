@@ -19,3 +19,7 @@ local.properties
 *.aab
 *.jks
 *.keystore
+
+# V2 local handoff (not part of the public Android source repository).
+/KneeEXO_Android_V2_Handoff/
+/KneeEXO_Android_V2_Handoff.zip

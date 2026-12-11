@@ -62,6 +62,9 @@ class MainActivity : ComponentActivity() {
                 pendingPeer = null
                 model.setDemo(enabled)
             }
+            override fun requestMode(session: Long, target: Int) = model.requestMode(session, target)
+            override fun submitConfig(session: Long, revision: Long, readEpoch: Long, profile: Int, fields: Map<Int, String>) =
+                model.submitConfig(session, revision, readEpoch, profile, fields)
             override fun demoScene(scene: DemoScene) = model.demoScene(scene)
         }
         setContent { KneeExoApp(model.state, actions) }
@@ -190,6 +193,15 @@ class ConsoleModel(app: Application) : AndroidViewModel(app) {
         ble.setForeground(visible && !inDemo)
         if (enabled) demoSource.reset()
         publish()
+    }
+
+    fun requestMode(session: Long, target: Int) = runAndPublish {
+        if (inDemo) demoSource.requestMode(session, target, SystemClock.elapsedRealtime()) else ble.requestMode(session, target)
+    }
+
+    fun submitConfig(session: Long, revision: Long, readEpoch: Long, profile: Int, fields: Map<Int, String>) = runAndPublish {
+        if (inDemo) demoSource.submitConfig(session, revision, readEpoch, profile, fields, SystemClock.elapsedRealtime())
+        else ble.submitConfig(session, revision, readEpoch, profile, fields)
     }
 
     fun demoScene(scene: DemoScene) {

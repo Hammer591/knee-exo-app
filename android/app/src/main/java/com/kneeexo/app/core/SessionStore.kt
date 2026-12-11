@@ -7,6 +7,7 @@ package com.kneeexo.app.core
  */
 class SessionStore {
     private data class Received(val frame: Frame, val at: Long)
+    private data class ReceivedPower(val value: PowerStatus, val at: Long)
     private data class FragmentGroup(
         val mtu: Int,
         val startedAt: Long,
@@ -25,6 +26,7 @@ class SessionStore {
     private val lastLiveNotify = arrayOfNulls<Frame>(Ecp.SYSTEM + 1)
     private val stagedConfigs = mutableMapOf<Int, Config>()
     private var latest: Frame? = null
+    private var power: ReceivedPower? = null
     private var latestAt = 0L
     private var recoveryFloor: Frame? = null // First live sample after stale/revision/reboot.
     private var live = false
@@ -51,6 +53,7 @@ class SessionStore {
         lastLiveNotify.fill(null)
         stagedConfigs.clear()
         latest = null
+        power = null
         latestAt = 0L
         recoveryFloor = null
         live = false
@@ -67,6 +70,11 @@ class SessionStore {
     fun acceptRead(generation: Long, id: Int, bytes: ByteArray, now: Long): Boolean {
         if (this.generation != generation) return false
         maintain(now)
+        if (id == Ecp.POWER) {
+            val value = Ecp.decodePower(bytes) ?: return malformed()
+            power = ReceivedPower(value, now)
+            return true
+        }
         if (id == Ecp.ASCENT || id == Ecp.DESCENT) {
             val config = Ecp.decodeConfig(id, bytes) ?: return malformed()
             if (!live || latest?.configAvailable != true || config.revision != latest?.revision || !config.readable) {
@@ -77,6 +85,10 @@ class SessionStore {
         }
         return acceptFrame(id, bytes, now)
     }
+
+    @Synchronized
+    fun power(now: Long): PowerStatus? =
+        power?.takeIf { isRecent(it.at, now, POWER_TIMEOUT_MS) }?.value
 
     /** True only when a complete reassembled value is accepted, not for individual partial fragments. */
     @Synchronized
@@ -185,6 +197,9 @@ class SessionStore {
         return latest?.revision?.takeIf { live }
     }
 
+    @Synchronized
+    fun clearConfigs() { stagedConfigs.clear() }
+
     /** Publish atomically: never expose just one group or a pair for a previous revision. */
     @Synchronized
     fun configs(now: Long): Map<Int, Config> {
@@ -292,6 +307,7 @@ class SessionStore {
                 // Two advancing samples on one stream confirm a new STM32 epoch. Clear all other
                 // old boot snapshots, configs, and partial groups; retain ESP32 group watermarks.
                 invalidateTelemetry()
+                power = null
                 for (stream in pending.indices) discardPending(stream)
                 frames.fill(null)
                 lastReceived.fill(null)
@@ -382,6 +398,7 @@ class SessionStore {
         const val STREAM_TIMEOUT_MS = 1_200L
         const val SYSTEM_TIMEOUT_MS = 2_500L
         const val FRAGMENT_TIMEOUT_MS = 500L
+        private const val POWER_TIMEOUT_MS = 2_200L
         private const val FIRMWARE_FRESH_US = 250_000uL
 
         private fun isRecent(at: Long?, now: Long, timeout: Long): Boolean = at != null && now - at in 0L until timeout

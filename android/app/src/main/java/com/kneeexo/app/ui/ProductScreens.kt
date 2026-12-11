@@ -1,6 +1,5 @@
 package com.kneeexo.app.ui
 
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -10,15 +9,19 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
@@ -27,7 +30,6 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.kneeexo.app.ConsoleActions
 import com.kneeexo.app.ConsoleState
 import com.kneeexo.app.DemoScene
@@ -35,10 +37,13 @@ import com.kneeexo.app.LinkPhase
 import com.kneeexo.app.Peer
 import com.kneeexo.app.R
 import com.kneeexo.app.RuntimeState
+import com.kneeexo.app.core.Ecp
+import com.kneeexo.app.core.RuntimeControl
 
 @Composable
 internal fun HomeScreen(
     state: ConsoleState,
+    actions: ConsoleActions,
     device: () -> Unit,
     runtime: () -> Unit,
     telemetry: () -> Unit,
@@ -55,12 +60,14 @@ internal fun HomeScreen(
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             Text(state.selected?.displayName() ?: "未选择设备", color = White,
                 style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-            Small("扫描 / 切换设备")
+            Small(if (state.deviceMode?.confirmed == true) "实际：${modeLabel(state.deviceMode.actual)} · 切换设备"
+                else "扫描 / 切换设备")
         }
         Badge(if (state.scanning) "扫描中" else phaseLabel(state.phase), if (state.scanning) Amber else phaseColor(state.phase))
         Glyph(Symbol.ARROW, Muted, 15)
     }
     ProductHero()
+    ModePanel(state, actions)
     if (state.runtime == RuntimeState.FAULT) {
         Panel {
             Index("运行告警", Coral)
@@ -68,7 +75,9 @@ internal fun HomeScreen(
             Small("进入运行状态查看标定详情，或在诊断页检查故障位。")
         }
     }
-    Entry(Symbol.RUNTIME, "运行与标定", runtimeLabel(state.runtime), runtime, if (state.demo) "演示" else null)
+    val runtimeSummary = if (state.demo) runtimeLabel(state.runtime) else
+        state.deviceMode?.takeIf { it.confirmed }?.let { "STM32 已确认：${modeLabel(it.actual)}" } ?: "查看设备模式与离线演示"
+    Entry(Symbol.RUNTIME, "运行与标定", runtimeSummary, runtime, if (state.demo) "演示" else null)
     Panel {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(9.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
@@ -81,57 +90,81 @@ internal fun HomeScreen(
         DataRow("蓝牙会话", if (state.session > 0) "#${state.session}" else "—", numeric = true)
     }
     Entry(Symbol.WAVE, "实时遥测", "大腿、腰部、电机与助力", telemetry)
-    Entry(Symbol.CONFIG, "只读配置", "上升、下降参数与版本校验", config)
+    Entry(Symbol.CONFIG, "助力参数", "上升、下降配置 · 台架权限与回读", config)
     Entry(Symbol.DIAG, "系统诊断", "收包计数、故障位与连接日志", diagnostics)
 }
 
 @Composable
 private fun ProductHero() {
-    val base = Color(0xFF1D3026)
-    Box(
-        Modifier.fillMaxWidth().defaultMinSize(minHeight = 286.dp).clip(PanelShape).background(base)
-            .border(1.dp, Color(0xFF4C6250), PanelShape),
-    ) {
-        Box(Modifier.matchParentSize()) {
+    Panel {
+        Index("01 / 双侧平台", Lime)
+        Text("膝关节外骨骼", Modifier.semantics { heading() }, color = White,
+            style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.ExtraBold)
+        Box(Modifier.fillMaxWidth().clip(PanelShape).background(Color(0xFF9BAFA5)), contentAlignment = Alignment.Center) {
             Image(
-                painterResource(R.drawable.kneeexo_hero), "膝关节外骨骼实拍：腰带、双侧绑带及膝关节电机模块",
-                Modifier.align(Alignment.CenterEnd).fillMaxWidth(.64f).fillMaxHeight(),
-                alignment = Alignment.CenterEnd, contentScale = ContentScale.FillHeight,
+                painterResource(R.drawable.kneeexo_hero), "双膝外骨骼产品渲染：腰带、双侧绑带和膝关节电机模块",
+                Modifier.widthIn(max = 270.dp).fillMaxWidth().aspectRatio(1086f / 1448f),
+                contentScale = ContentScale.Fit,
             )
-            Box(Modifier.matchParentSize().background(Brush.horizontalGradient(
-                0f to base, .33f to base, .50f to base.copy(alpha = .85f),
-                .68f to base.copy(alpha = .12f), 1f to Color.Transparent,
-            )))
-            Box(Modifier.matchParentSize().background(Brush.verticalGradient(
-                0f to Color(0x32203128), .55f to Color.Transparent, 1f to Color(0xBB101A15),
-            )))
-            Canvas(Modifier.matchParentSize()) {
-                val x = size.width * .07f
-                val top = size.height * .16f
-                val length = 9.dp.toPx()
-                for (i in 0..13) {
-                    val y = top + (size.height * .65f / 13) * i
-                    drawLine(Lime.copy(alpha = if (i % 3 == 0) .43f else .22f), Offset(x, y),
-                        Offset(x + if (i % 3 == 0) length else length * .45f, y), 1.dp.toPx())
-                }
+        }
+        Small("双侧腰带与膝部模块 · 蓝牙遥测工作台")
+    }
+}
+
+private fun modeLabel(mode: Int?) = when (mode) {
+    0 -> "Idle（待机）"
+    1 -> "标定"
+    2 -> "助力"
+    else -> "未知"
+}
+
+@Composable
+private fun ModePanel(state: ConsoleState, actions: ConsoleActions) {
+    var confirm by remember(state.session, state.selected?.address, state.demo) { mutableStateOf(false) }
+    val mode = state.deviceMode
+    val fault = state.runtime == RuntimeState.FAULT || state.power?.undervoltageLatched == true ||
+        state.frames[Ecp.SYSTEM]?.let { it.telemetryFresh && it.faultMask and RuntimeControl.PROTECTION_MASK != 0 } == true
+    Panel {
+        Index(if (state.demo) "演示 / 运行模式" else "STM32 / 运行模式", Teal)
+        SectionTitle(when {
+            mode?.fresh == false -> "实际模式未知 · 状态过期"
+            mode?.confirmed == true -> modeLabel(mode.actual)
+            mode?.fresh == true -> "未确认 · 报告 ${modeLabel(mode.actual)}"
+            !state.linked -> "未连接"
+            !state.modeSupported -> "设备未提供运行模式"
+            else -> "正在读取设备状态"
+        })
+        if (fault) Small("设备报告保护告警；不可进入助力或提交参数。", Coral)
+        if (mode?.fresh == true) {
+            DataRow("设备请求", modeLabel(mode.requested))
+            if (mode.stmResult != RuntimeControl.OK) Small(when (mode.stmResult) {
+                2 -> "STM32 会话租约已过期"
+                3 -> "STM32 要求回 Idle"
+                else -> "STM32 尚未确认会话"
+            }, Amber)
+        }
+        state.pendingMode?.let { Small("等待确认：${modeLabel(it)}", Amber) }
+        state.controlMessage?.let { Small(it, if (state.controlBusy) Amber else Teal) }
+        if (state.controlCapabilities == null) {
+            if (state.linked) Small(if (state.mtu < RuntimeControl.MTU) "未满足 ATT MTU 27，或旧固件未声明真实控制能力。" else "未声明兼容的真实控制能力，仅可读取。")
+        } else {
+            Small(if (state.demo) "模拟操作，不访问蓝牙。" else "仅用于输出禁能台架。离开前台会结束手机助力会话。")
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                SecondaryAction("请求 Idle", { actions.requestMode(state.session, RuntimeControl.IDLE) }, Modifier.weight(1f), state.canRequestIdle)
+                PrimaryAction("请求助力", { confirm = true }, Modifier.weight(1f), state.canRequestAssist)
             }
         }
-        Column(
-            Modifier.defaultMinSize(minHeight = 286.dp).fillMaxWidth(.65f)
-                .padding(start = 44.dp, end = 5.dp, top = 22.dp, bottom = 20.dp),
-            verticalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Index("01 / 双侧平台", Lime)
-            Column(Modifier.padding(vertical = 14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("膝关节\n外骨骼", Modifier.semantics { heading() }, color = White, fontWeight = FontWeight.ExtraBold,
-                    fontSize = 37.sp, lineHeight = 42.sp)
-                Small("蓝牙遥测工作台", Color(0xFFD0DED3))
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                Box(Modifier.width(16.dp).height(2.dp).background(Lime))
-                Index("设备实拍", Teal)
-            }
-        }
+    }
+    if (confirm) {
+        AlertDialog(
+            onDismissRequest = { confirm = false },
+            title = { Text(if (state.demo) "模拟请求助力？" else "请求台架助力模式？") },
+            text = { Text(if (state.demo) "只更新演示状态，不发送任何蓝牙命令。" else
+                "请确认无人穿戴，且驱动断电或已硬件禁能。最终结果以 STM32 确认为准。") },
+            confirmButton = { TextButton(onClick = { confirm = false; actions.requestMode(state.session, RuntimeControl.ASSIST) },
+                enabled = state.canRequestAssist) { Text("确认请求") } },
+            dismissButton = { TextButton(onClick = { confirm = false }) { Text("取消") } },
+        )
     }
 }
 
@@ -244,7 +277,8 @@ private val sceneLabels = mapOf(
 @Composable
 internal fun RuntimeScreen(state: ConsoleState, actions: ConsoleActions) {
     PageTitle("05 / 运行状态", "运行与标定", "蓝牙会话、整机运行、标定阶段分别显示。")
-    Panel {
+    if (!state.demo) ModePanel(state, actions)
+    if (state.demo) Panel {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Index("整机状态", Teal)
@@ -264,7 +298,7 @@ internal fun RuntimeScreen(state: ConsoleState, actions: ConsoleActions) {
         val calibration = state.calibration
         if (calibration == null) {
             SectionTitle("未收到标定信息")
-            Small("本应用只读，不启动或确认实机标定；下降尚无 KVPC 标定结果。")
+            Small("本应用不启动或确认实机标定；下降尚无 KVPC 标定结果。")
         } else {
             val stage = calibration.stage
             val confirmed = stage == DemoScene.CONFIRMED || calibration.applied

@@ -5,6 +5,19 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class EcpTest {
+    @Test fun powerStatusParsesRuntimeCurrentSnapshots() {
+        val healthy = byteArrayOf(1, 13, 5, 0, 0xC0.toByte(), 0x5D, 0, 0)
+        assertEquals(PowerStatus(true, 24_000, false), Ecp.decodePower(healthy))
+        val latched = byteArrayOf(1, 13, 7, 0, 0x28, 0x55, 0, 0)
+        assertEquals(PowerStatus(true, 21_800, true), Ecp.decodePower(latched))
+        assertEquals(PowerStatus(true, null, true), Ecp.decodePower(byteArrayOf(1, 13, 6, 0, 0, 0, 0, 0)))
+        assertEquals(PowerStatus(false, null, false), Ecp.decodePower(byteArrayOf(1, 13, 0, 0, 0, 0, 0, 0)))
+        assertNull(Ecp.decodePower(healthy.copyOf(7)))
+        assertNull(Ecp.decodePower(healthy.copyOf().apply { this[2] = 1 }))
+        assertNull(Ecp.decodePower(healthy.copyOf().apply { this[2] = 4 }))
+        assertNull(Ecp.decodePower(healthy.copyOf().apply { this[3] = 1 }))
+    }
+
     @Test fun handoffConfigPairMatchesReadOnlyRevisionAndValues() {
         val ascent = requireNotNull(Ecp.decodeConfig(Ecp.ASCENT, fixture("ascent_config")))
         val descent = requireNotNull(Ecp.decodeConfig(Ecp.DESCENT, fixture("descent_config")))
@@ -13,7 +26,7 @@ class EcpTest {
             assertEquals(0xFF, config.supportedMask)
             assertEquals(0, config.writableMask)
             assertEquals(1, config.permissions)
-            assertTrue(config.readOnly)
+            assertEquals(0, RuntimeControl.usableMask(null, config))
             assertFalse(config.mismatch)
         }
         assertEquals(listOf(0.20f, 0.006f, 0f, 1f, 0f, 0.35f, 0.1f, 0.08f), (0..7).map(ascent::validValue))
@@ -28,7 +41,8 @@ class EcpTest {
         assertEquals(0xFF, before.supportedMask)
         assertEquals(8, before.writableMask)
         assertEquals(3, before.permissions)
-        assertTrue(before.readOnly && after.readOnly)
+        assertEquals(0, RuntimeControl.usableMask(null, before))
+        assertEquals(0, RuntimeControl.usableMask(null, after))
         assertEquals(1f, before.validValue(3)!!, 0f)
         assertEquals(0.9f, after.validValue(3)!!, 0f)
         assertEquals(before.values, after.values.toMutableList().apply { set(3, 1f) })

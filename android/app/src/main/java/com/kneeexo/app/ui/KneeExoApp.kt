@@ -97,7 +97,7 @@ fun KneeExoApp(state: ConsoleState, actions: ConsoleActions) {
                     ) {
                         when (page) {
                             Page.HOME -> HomeScreen(
-                                state, device = { page = Page.DEVICE }, runtime = { page = Page.RUNTIME },
+                                state, actions, device = { page = Page.DEVICE }, runtime = { page = Page.RUNTIME },
                                 telemetry = { page = Page.TELEMETRY }, config = { page = Page.CONFIG },
                                 diagnostics = { page = Page.DIAG },
                             )

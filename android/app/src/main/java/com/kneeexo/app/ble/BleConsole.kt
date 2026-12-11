@@ -31,7 +31,10 @@ import android.text.format.DateFormat
 import com.kneeexo.app.ConsoleState
 import com.kneeexo.app.LinkPhase
 import com.kneeexo.app.Peer
+import com.kneeexo.app.core.ControlSession
+import com.kneeexo.app.core.DeviceMode
 import com.kneeexo.app.core.Ecp
+import com.kneeexo.app.core.RuntimeControl
 import com.kneeexo.app.core.SessionStore
 import java.util.UUID
 
@@ -70,6 +73,7 @@ internal class BleConsole(private val context: Context, private val changed: () 
         const val RELEASE_MS = 450L
         const val CONFIG_STABLE_MS = 450L
         const val CONFIG_RETRY_MS = 1_400L
+        const val POWER_POLL_MS = 1_000L
         const val SINGLE_SYSTEM_MTU = 103 // 3 ATT + 8 fragment header + 92 System Status
         val RETRIES_MS = listOf(1_000L, 2_500L, 5_000L)
         val STREAMS = listOf(Ecp.THIGH, Ecp.WAIST, Ecp.MOTOR, Ecp.ASSIST)
@@ -79,12 +83,19 @@ internal class BleConsole(private val context: Context, private val changed: () 
         val ECP_SERVICE: UUID = uuidFor("0200")
         val CCCD: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
         val UUIDS = (1..7).associateWith { uuidFor("020$it") }
+        val POWER_UUID = uuidFor("020d")
+        val CONTROL_IDS = setOf(RuntimeControl.STATUS, RuntimeControl.CAP, RuntimeControl.RESULT, RuntimeControl.COMMAND)
+        val CONTROL_UUIDS = CONTROL_IDS.associateWith { uuidFor("02%02x".format(java.util.Locale.ROOT, it)) }
         fun uuidFor(tail: String) = UUID.fromString("7b1e$tail-9c42-4b21-a8e1-37d4b1234567")
     }
 
     private enum class Stage { NONE, CONNECT, SERVICES, MTU, READY }
-    private enum class OpKind { READ, SUBSCRIBE, UNSUBSCRIBE }
-    private data class Op(val kind: OpKind, val id: Int, val revision: Long? = null)
+    private enum class OpKind { READ, WRITE, SUBSCRIBE, UNSUBSCRIBE }
+    private data class Op(
+        val kind: OpKind, val id: Int, val revision: Long? = null,
+        val command: ControlSession.Command? = null, val readEpoch: Long? = null, val issuedAt: Long = 0,
+    )
+    private data class EditRequest(val revision: Long, val profile: Int, val fields: Map<Int, String>)
     private data class Scan(val scanner: BluetoothLeScanner, val callback: ScanCallback, val timeout: Runnable)
 
     private val handler = Handler(Looper.getMainLooper())
@@ -113,6 +124,7 @@ internal class BleConsole(private val context: Context, private val changed: () 
     private val readStreams = linkedSetOf<Int>()
     private var needSystem = false
     private var lastSystemPoll: Long? = null
+    private var lastPowerPoll: Long? = null
     private var lastStreamPoll: Long? = null
     private var configKey: Long? = null
     private var configStableSince = 0L
@@ -121,6 +133,19 @@ internal class BleConsole(private val context: Context, private val changed: () 
     private var configStep = 0
     private var forceConfig = false
     private var linkReadyAt = 0L
+    private var control = ControlSession()
+    private var runtimeStatus: DeviceMode? = null
+    private var lastRuntimePoll: Long? = null
+    private var lastResultPoll: Long? = null
+    private var lastHeartbeat: Long? = null
+    private var runtimeReadAt: Long? = null
+    private var needCapability = false
+    private var queuedMode: Int? = null
+    private var queuedConfig: EditRequest? = null
+    private var controlNotice: String? = null
+    private var loggedControlMessage: String? = null
+    private var syncedReadEpoch = 0L
+    private var wasHealthyIdle = false
 
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -147,23 +172,108 @@ internal class BleConsole(private val context: Context, private val changed: () 
         else context.registerReceiver(receiver, filter)
     }
 
+    private fun deviceMode(now: Long): DeviceMode? = runtimeStatus?.let { status ->
+        if (expired(runtimeReadAt, now, RuntimeControl.STATUS_FRESH_MS))
+            status.copy(fresh = false, confirmed = false, actual = 255) else status
+    }
+
+    private fun controlAuthorized(): Boolean = foreground && stage == Stage.READY &&
+        RuntimeControl.authorized(control.capability, mtu) && BleAccess.enabled(context)
+
+    private fun noFault(now: Long): Boolean = store.frame(Ecp.SYSTEM, now)?.let { system ->
+        system.telemetryFresh && system.faultMask and RuntimeControl.PROTECTION_MASK == 0 &&
+            (!system.systemStatusFresh || system.systemFaultMask and RuntimeControl.PROTECTION_MASK == 0) &&
+            store.power(now)?.undervoltageLatched != true
+    } == true
+
+    private fun canMode(target: Int, now: Long): Boolean = controlAuthorized() && !control.busy &&
+        RuntimeControl.allowsMode(deviceMode(now), target, noFault(now))
+
+    private fun canConfig(now: Long): Boolean = controlAuthorized() && !control.configBlocked &&
+        RuntimeControl.allowsConfig(deviceMode(now), noFault(now), control.capability, store.revision(now), store.configs(now))
+
+    private fun syncControl() {
+        if (syncedReadEpoch != control.readbackEpoch) {
+            syncedReadEpoch = control.readbackEpoch
+            forceFreshPair()
+            needSystem = true
+        }
+        val message = controlNotice ?: control.message
+        if (message != loggedControlMessage) {
+            loggedControlMessage = message
+            message?.let(::log)
+        }
+    }
+
+    private fun forceFreshPair() {
+        store.clearConfigs()
+        configTarget = null
+        configStep = 0
+        nextConfigAttempt = 0
+        forceConfig = true
+    }
+
+    fun requestMode(session: Long, target: Int) {
+        if (session != generation || queuedMode != null || queuedConfig != null) return
+        if (!canMode(target, SystemClock.elapsedRealtime())) return controlRejected("模式请求未发送：当前会话或状态不符合条件。")
+        controlNotice = null
+        queuedMode = target
+        changed()
+        pump()
+    }
+
+    fun submitConfig(session: Long, revision: Long, readEpoch: Long, profile: Int, fields: Map<Int, String>) {
+        if (session != generation || readEpoch != control.readbackEpoch || queuedMode != null || queuedConfig != null) return
+        val now = SystemClock.elapsedRealtime()
+        if (!canConfig(now) || store.revision(now) != revision || profile != Ecp.ASCENT)
+            return controlRejected("配置未发送：需要同版本读回及新鲜、无故障的确认 Idle。")
+        controlNotice = null
+        queuedConfig = EditRequest(revision, profile, fields.toMap())
+        changed()
+        pump()
+    }
+
+    private fun controlRejected(message: String) {
+        controlNotice = message
+        syncControl()
+        changed()
+    }
+
     fun snapshot(now: Long): ConsoleState = ConsoleState(
         phase = phase, scanning = scan != null, peers = peers.values.sortedByDescending { it.rssi },
         selected = selected, mtu = mtu, session = generation, status = status, now = now,
         telemetryFresh = store.telemetryFresh(now), systemDiagnosticsFresh = store.systemDiagnosticsFresh(now),
         systemStatusFresh = store.systemStatusFresh(now), revision = store.revision(now),
+        powerSupported = Ecp.POWER in characteristics, power = store.power(now),
         frames = FRAME_IDS.mapNotNull { id -> store.frame(id, now)?.let { id to it } }.toMap(),
         ages = FRAME_IDS.mapNotNull { id -> store.age(id, now)?.let { id to it } }.toMap(),
         configs = store.configs(now), configReady = store.configReady(now),
         malformedCount = store.malformedCount, fragmentDropCount = store.fragmentDropCount,
         logs = logs.toList(),
+        modeSupported = RuntimeControl.STATUS in characteristics, deviceMode = deviceMode(now),
+        controlCapabilities = control.capability?.takeIf { mtu >= RuntimeControl.MTU },
+        controlBusy = control.busy || queuedMode != null || queuedConfig != null,
+        pendingMode = queuedMode ?: control.pendingTarget,
+        controlMessage = when {
+            queuedMode != null -> "模式请求排队，发送前将重检状态…"
+            queuedConfig != null -> "配置请求排队，发送前将重检权限与 revision…"
+            else -> controlNotice ?: control.message
+        },
+        canRequestAssist = canMode(RuntimeControl.ASSIST, now) && queuedMode == null && queuedConfig == null,
+        canRequestIdle = canMode(RuntimeControl.IDLE, now) && queuedMode == null && queuedConfig == null,
+        canSubmitConfig = canConfig(now) && queuedMode == null && queuedConfig == null,
+        controlReadEpoch = control.readbackEpoch,
     )
 
     fun setForeground(visible: Boolean) {
         foreground = visible
         if (!visible) {
             stopScan(true)
-            if (phase == LinkPhase.RETRYING) {
+            if (control.capability != null && stage == Stage.READY) {
+                endSession()
+                phase = LinkPhase.DISCONNECTED
+                report("已离开前台并断开台架会话；设备停止续租，回前台须重新连接。")
+            } else if (phase == LinkPhase.RETRYING) {
                 endSession()
                 phase = LinkPhase.DISCONNECTED
                 report("自动重连已暂停。回到前台后可手动重连。")
@@ -178,6 +288,9 @@ internal class BleConsole(private val context: Context, private val changed: () 
 
     fun tick(now: Long) {
         if (stage != Stage.READY || !foreground) return
+        if (!BleAccess.enabled(context)) return fail("蓝牙权限或连接不可用；手机助力停止续租。", retry = false)
+        control.timeout(now)
+        syncControl()
         if (retries > 0 && now - linkReadyAt >= 6_000) retries = 0
         if ((store.age(Ecp.SYSTEM, now) ?: Long.MAX_VALUE) >= 2_200 && expired(lastSystemPoll, now, 1_800)) {
             needSystem = true
@@ -308,6 +421,14 @@ internal class BleConsole(private val context: Context, private val changed: () 
     fun refresh() {
         if (stage != Stage.READY) return report("当前未连接，无法读取设备。")
         needSystem = true
+        lastPowerPoll = null
+        lastRuntimePoll = null
+        if (control.capability == null) needCapability = RuntimeControl.CAP in characteristics
+        if (queuedConfig == null && queuedMode == null) {
+            controlNotice = null
+            control.refreshRecovery(SystemClock.elapsedRealtime())
+            syncControl()
+        }
         blocked.clear()
         requestedStream?.let { readStreams.add(it) }
         forceConfig = true
@@ -345,12 +466,13 @@ internal class BleConsole(private val context: Context, private val changed: () 
     }
 
     private fun fail(message: String, retry: Boolean) {
+        val outcome = if (control.busy) "$message 未完成的事务结果未确认，重连后重读设备，不自动重发。" else message
         val peer = selected
         endSession()
         if (!closed && retry && peer != null && foreground && retries < RETRIES_MS.size && BleAccess.enabled(context)) {
             val wait = RETRIES_MS[retries++]
             phase = LinkPhase.RETRYING
-            report("$message 自动重连 $retries/${RETRIES_MS.size}。")
+            report("$outcome 自动重连 $retries/${RETRIES_MS.size}。")
             val token = generation
             val task = Runnable {
                 connectTask = null
@@ -360,7 +482,7 @@ internal class BleConsole(private val context: Context, private val changed: () 
             handler.postDelayed(task, wait)
         } else {
             phase = if (retry) LinkPhase.DISCONNECTED else LinkPhase.ERROR
-            report(message)
+            report(outcome)
         }
     }
 
@@ -386,6 +508,7 @@ internal class BleConsole(private val context: Context, private val changed: () 
         mtu = 23
         needSystem = false
         lastSystemPoll = null
+        lastPowerPoll = null
         lastStreamPoll = null
         configKey = null
         configStableSince = 0L
@@ -393,6 +516,19 @@ internal class BleConsole(private val context: Context, private val changed: () 
         configStep = 0
         nextConfigAttempt = 0L
         forceConfig = false
+        control = ControlSession()
+        runtimeStatus = null
+        runtimeReadAt = null
+        lastRuntimePoll = null
+        lastResultPoll = null
+        lastHeartbeat = null
+        needCapability = false
+        queuedMode = null
+        queuedConfig = null
+        controlNotice = null
+        loggedControlMessage = null
+        syncedReadEpoch = 0
+        wasHealthyIdle = false
     }
 
     private fun arm(millis: Long, message: String) {
@@ -414,6 +550,7 @@ internal class BleConsole(private val context: Context, private val changed: () 
         stage = Stage.READY
         phase = LinkPhase.CONNECTED
         linkReadyAt = SystemClock.elapsedRealtime()
+        needCapability = RuntimeControl.CAP in characteristics
         needSystem = true
         requestedStream?.let { readStreams.add(it) }
         report("ECP-V1 已连接 · ATT MTU $mtu · 整机 ID 未提供。")
@@ -422,12 +559,67 @@ internal class BleConsole(private val context: Context, private val changed: () 
 
     private fun desired(): Set<Int> = if (mtu >= SINGLE_SYSTEM_MTU) FRAME_IDS.toSet() else setOfNotNull(Ecp.SYSTEM, requestedStream)
 
-    /** Reconcile subscriptions first; never issue overlapping platform GATT operations. */
+    private fun controlJob(now: Long): Op? {
+        if (!foreground) return null
+        if (needCapability) {
+            needCapability = false
+            return Op(OpKind.READ, RuntimeControl.CAP, issuedAt = now)
+        }
+        val target = queuedMode
+        if (target != null) {
+            queuedMode = null
+            if (canMode(target, now)) control.startMode(target, now)?.let {
+                lastHeartbeat = now
+                lastResultPoll = null
+                syncControl()
+                return Op(OpKind.WRITE, RuntimeControl.COMMAND, command = it)
+            }
+            controlRejected("模式请求未发送：排队期间状态已变更。")
+        }
+        queuedConfig?.let { request ->
+            queuedConfig = null
+            val config = store.configs(now)[request.profile]
+            val patch = RuntimeControl.validate(config, RuntimeControl.usableMask(control.capability, config), request.fields).patch
+            if (canConfig(now) && store.revision(now) == request.revision && patch != null) {
+                control.startConfig(request.revision, store.configs(now), patch, now)?.let {
+                    lastResultPoll = null
+                    syncControl()
+                    return Op(OpKind.WRITE, RuntimeControl.COMMAND, command = it)
+                }
+            }
+            controlRejected("配置未发送：版本、权限、状态或参数校验未通过。")
+        }
+        if (control.leaseWanted && expired(lastHeartbeat, now, RuntimeControl.KEEPALIVE_MS) && controlAuthorized() &&
+            deviceMode(now)?.fresh == true && noFault(now)) {
+            // No delayed renewal beyond a full device lease, even if Android's queue stalled.
+            if (expired(lastHeartbeat, now, RuntimeControl.LEASE_MS.toLong())) control.stopLease()
+            else control.heartbeat()?.let {
+                lastHeartbeat = now
+                return Op(OpKind.WRITE, RuntimeControl.COMMAND, command = it)
+            }
+        }
+        if (RuntimeControl.STATUS in characteristics && expired(lastRuntimePoll, now, RuntimeControl.POLL_MS)) {
+            lastRuntimePoll = now
+            return Op(OpKind.READ, RuntimeControl.STATUS, issuedAt = now)
+        }
+        if (control.wantsResult && expired(lastResultPoll, now, 250)) {
+            lastResultPoll = now
+            return Op(OpKind.READ, RuntimeControl.RESULT, issuedAt = now)
+        }
+        control.nextReadback?.let { return Op(OpKind.READ, it, readEpoch = control.readbackEpoch, issuedAt = now) }
+        return null
+    }
+
+    /** Serialize control requests, subscriptions, and reads in the same Android GATT queue. */
     private fun pump() {
         if (stage != Stage.READY || op != null) return
         val active = gatt ?: return
         if (!BleAccess.enabled(context)) return fail("蓝牙不可用，连接已结束。", retry = false)
         val now = SystemClock.elapsedRealtime()
+        // Masks depend on current STM32 eligibility, not on config content/revision.
+        val healthyIdle = controlAuthorized() && deviceMode(now)?.idle == true && noFault(now)
+        if (healthyIdle && !wasHealthyIdle) forceFreshPair()
+        wasHealthyIdle = healthyIdle
         val desired = desired()
         val available = store.revision(now)?.takeIf { store.configReady(now) }
         if (available != configKey) {
@@ -439,7 +631,7 @@ internal class BleConsole(private val context: Context, private val changed: () 
         }
         val remove = (subscribed - desired).firstOrNull()
         val add = (desired - subscribed - blocked).firstOrNull()
-        val job = when {
+        val job = controlJob(now) ?: when {
             needSystem -> {
                 needSystem = false
                 lastSystemPoll = now
@@ -452,6 +644,10 @@ internal class BleConsole(private val context: Context, private val changed: () 
                 readStreams.remove(id)
                 lastStreamPoll = now
                 Op(OpKind.READ, id)
+            }
+            foreground && Ecp.POWER in characteristics && expired(lastPowerPoll, now, POWER_POLL_MS) -> {
+                lastPowerPoll = now
+                Op(OpKind.READ, Ecp.POWER)
             }
             available != null && now - configStableSince >= CONFIG_STABLE_MS && now >= nextConfigAttempt &&
                 (configTarget != null || forceConfig || store.configs(now).size < CONFIG_IDS.size) -> {
@@ -468,6 +664,16 @@ internal class BleConsole(private val context: Context, private val changed: () 
         val started = runCatching {
             when (job.kind) {
                 OpKind.READ -> active.readCharacteristic(characteristic)
+                OpKind.WRITE -> {
+                    val bytes = checkNotNull(job.command).bytes
+                    if (Build.VERSION.SDK_INT >= 33) {
+                        active.writeCharacteristic(characteristic, bytes, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) == BluetoothStatusCodes.SUCCESS
+                    } else {
+                        characteristic.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                        characteristic.value = bytes
+                        active.writeCharacteristic(characteristic)
+                    }
+                }
                 OpKind.SUBSCRIBE, OpKind.UNSUBSCRIBE -> {
                     val enable = job.kind == OpKind.SUBSCRIBE
                     val descriptor = checkNotNull(characteristic.getDescriptor(CCCD))
@@ -483,7 +689,10 @@ internal class BleConsole(private val context: Context, private val changed: () 
                 }
             }
         }.getOrDefault(false)
-        if (started) arm(OP_MS, "GATT ${label(job.id)} ${operationLabel(job.kind)}超时。")
+        val isControl = job.id in CONTROL_IDS || job.readEpoch != null
+        if (started) arm(if (isControl) 1_600L else OP_MS,
+            if (isControl) "GATT ${label(job.id)} ${operationLabel(job.kind)}超时；结果未确认，重连后重读，不重发。"
+            else "GATT ${label(job.id)} ${operationLabel(job.kind)}超时。")
         else {
             // No callback is expected when the synchronous API rejects the operation.
             finishOp(job, -1, null)
@@ -496,6 +705,7 @@ internal class BleConsole(private val context: Context, private val changed: () 
         val success = result == BluetoothGatt.GATT_SUCCESS
         val characteristic = characteristics[job.id]
         when (job.kind) {
+            OpKind.WRITE -> if (!success) control.transportFailure(checkNotNull(job.command), SystemClock.elapsedRealtime())
             OpKind.SUBSCRIBE -> {
                 if (success) subscribed.add(job.id) else {
                     blocked.add(job.id)
@@ -515,6 +725,13 @@ internal class BleConsole(private val context: Context, private val changed: () 
             OpKind.READ -> {
                 val hadMalformed = store.malformedCount
                 val now = SystemClock.elapsedRealtime()
+                if (job.id in CONTROL_IDS || job.readEpoch != null) {
+                    finishControlRead(job, value.takeIf { success }, now)
+                    syncControl()
+                    changed()
+                    handler.post { pump() }
+                    return
+                }
                 val accepted = success && value != null &&
                     (job.revision == null || store.revision(now) == job.revision && store.configReady(now)) &&
                     store.acceptRead(generation, job.id, value, now)
@@ -527,18 +744,44 @@ internal class BleConsole(private val context: Context, private val changed: () 
                         nextConfigAttempt = now + CONFIG_RETRY_MS
                         if (pair) {
                             forceConfig = false
-                            log("两组只读配置已核对，revision 0x${job.revision.toString(16).uppercase()}。")
+                            log("两组配置已核对，revision 0x${job.revision.toString(16).uppercase()}。")
                         } else if (!success && result != 14) log("${label(job.id)} 读取失败（$result）；等待配置版本稳定后重试。")
                     }
-                } else if (!success && result != 14 && job.id == Ecp.SYSTEM) {
-                    log("System Status 读取失败（$result）。")
+                } else if (!success && result != 14 && job.id in listOf(Ecp.SYSTEM, Ecp.POWER)) {
+                    log("${label(job.id)} 读取失败（$result）。")
                 }
                 if (store.malformedCount > hadMalformed) log("${label(job.id)} Read 值校验失败。")
             }
         }
+        syncControl()
         changed()
         // The GATT callback completes before the next operation enters Android's queue.
         handler.post { pump() }
+    }
+
+    private fun finishControlRead(job: Op, value: ByteArray?, now: Long) {
+        control.timeout(now)
+        when (job.id) {
+            RuntimeControl.CAP -> {
+                control.capability = value?.let(RuntimeControl::capabilities)
+                if (control.capability == null) log("真实控制能力读取失败或不受支持，保持只读。")
+                else log(if (mtu >= RuntimeControl.MTU) "已读取台架控制能力（输出禁能）。" else "MTU 不足，控制保持只读。")
+            }
+            RuntimeControl.STATUS -> {
+                val decoded = value?.takeIf { now - job.issuedAt < RuntimeControl.STATUS_FRESH_MS }
+                    ?.let(RuntimeControl::status)
+                if (decoded != null) runtimeStatus = decoded
+                runtimeReadAt = job.issuedAt.takeIf { decoded != null }
+                control.observeMode(deviceMode(now), now)
+            }
+            RuntimeControl.RESULT -> value?.let(RuntimeControl::result)?.let {
+                control.acceptResult(it, now)
+                if (control.isModeWaiting && !control.wantsResult) lastRuntimePoll = null
+            }
+            else -> if (job.readEpoch == control.readbackEpoch && control.nextReadback == job.id) {
+                control.acceptReadback(job.id, value?.let { Ecp.decodeConfig(job.id, it) }, now)
+            }
+        }
     }
 
     private fun label(id: Int) = when (id) {
@@ -548,9 +791,18 @@ internal class BleConsole(private val context: Context, private val changed: () 
         Ecp.ASSIST -> "助力"
         Ecp.ASCENT -> "上升配置"
         Ecp.DESCENT -> "下降配置"
+        Ecp.POWER -> "VBUS"
+        RuntimeControl.STATUS -> "实际模式"
+        RuntimeControl.CAP -> "控制能力"
+        RuntimeControl.RESULT -> "控制结果"
+        RuntimeControl.COMMAND -> "控制命令"
         else -> "系统状态"
     }
-    private fun operationLabel(kind: OpKind) = if (kind == OpKind.READ) "读取" else "订阅"
+    private fun operationLabel(kind: OpKind) = when (kind) {
+        OpKind.READ -> "读取"
+        OpKind.WRITE -> "写入"
+        else -> "订阅"
+    }
 
     private inner class Callbacks(private val token: Long) : BluetoothGattCallback() {
         private fun dispatch(link: BluetoothGatt, event: () -> Unit) {
@@ -579,6 +831,22 @@ internal class BleConsole(private val context: Context, private val changed: () 
                     (id in FRAME_IDS && ((item.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY) == 0 || item.getDescriptor(CCCD) == null))
                 ) return@dispatch fail("ECP-V1 ${label(id)} 特征或能力缺失，设备不兼容。", retry = false)
                 characteristics[id] = item
+            }
+            val power = service.getCharacteristic(POWER_UUID)
+            if (power != null && (power.properties and BluetoothGattCharacteristic.PROPERTY_READ) != 0) {
+                characteristics[Ecp.POWER] = power
+            }
+            fun optional(id: Int, property: Int): BluetoothGattCharacteristic? =
+                service.getCharacteristic(CONTROL_UUIDS.getValue(id))?.takeIf { it.properties and property != 0 }
+            val runtime = optional(RuntimeControl.STATUS, BluetoothGattCharacteristic.PROPERTY_READ)
+            val capability = optional(RuntimeControl.CAP, BluetoothGattCharacteristic.PROPERTY_READ)
+            val resultChar = optional(RuntimeControl.RESULT, BluetoothGattCharacteristic.PROPERTY_READ)
+            val command = optional(RuntimeControl.COMMAND, BluetoothGattCharacteristic.PROPERTY_WRITE)
+            if (runtime != null) characteristics[RuntimeControl.STATUS] = runtime
+            if (runtime != null && capability != null && resultChar != null && command != null) {
+                characteristics[RuntimeControl.CAP] = capability
+                characteristics[RuntimeControl.RESULT] = resultChar
+                characteristics[RuntimeControl.COMMAND] = command
             }
             stage = Stage.MTU
             if (runCatching { link.requestMtu(247) }.getOrDefault(false)) {
@@ -630,13 +898,19 @@ internal class BleConsole(private val context: Context, private val changed: () 
             dispatch(link) {
                 val job = op ?: return@dispatch
                 val recent = SystemClock.elapsedRealtime() - arrived < SessionStore.STREAM_TIMEOUT_MS
-                if (job.kind == OpKind.READ && UUIDS[job.id] == uuid) finishOp(job, result, value.takeIf { recent })
+                if (job.kind == OpKind.READ && characteristics[job.id]?.uuid == uuid)
+                    finishOp(job, result, value.takeIf { recent })
             }
+        }
+
+        override fun onCharacteristicWrite(link: BluetoothGatt, characteristic: BluetoothGattCharacteristic, result: Int) = dispatch(link) {
+            val job = op ?: return@dispatch
+            if (job.kind == OpKind.WRITE && characteristics[job.id]?.uuid == characteristic.uuid) finishOp(job, result, null)
         }
 
         override fun onDescriptorWrite(link: BluetoothGatt, descriptor: BluetoothGattDescriptor, result: Int) = dispatch(link) {
             val job = op ?: return@dispatch
-            if (job.kind != OpKind.READ && descriptor.uuid == CCCD && UUIDS[job.id] == descriptor.characteristic.uuid) {
+            if (job.kind in listOf(OpKind.SUBSCRIBE, OpKind.UNSUBSCRIBE) && descriptor.uuid == CCCD && UUIDS[job.id] == descriptor.characteristic.uuid) {
                 finishOp(job, result, null)
             }
         }

@@ -13,11 +13,13 @@ object Ecp {
     const val ASCENT = 5
     const val DESCENT = 6
     const val SYSTEM = 7
+    const val POWER = 13
 
     const val FLAG_TELEMETRY_FRESH = 1
     const val FLAG_CONFIG_AVAILABLE = 2
     const val FLAG_SYSTEM_STATUS_FRESH = 4
     const val PERMISSION_READ = 1
+    const val PERMISSION_WRITE = 2
     internal const val VERSION = 1
     internal const val FRAGMENT_HEADER_SIZE = 8
     private const val FRAME_HEADER_SIZE = 20
@@ -75,9 +77,21 @@ object Ecp {
         if (bytes.size != CONFIG_SIZE) return null
         val b = bytes.littleEndian()
         if (b.u8(0) != VERSION || b.u8(1) != terrain || b.u8(5) > 1 || b.u16(6) != 0) return null
-        // Keep the wire capability metadata, including M2C bit 1/WRITE, for diagnostics only.
+        // Keep the wire capability metadata, including M2C bit 1/WRITE, Control authorization additionally requires the independent Runtime control service capability.
         return Config(id, b.u32(8), b.u8(2), b.u8(3), b.u8(4), b.u8(5) != 0,
             immutableList(8) { b.getFloat(12 + 4 * it) })
+    }
+
+    fun decodePower(bytes: ByteArray): PowerStatus? {
+        if (bytes.size != 8) return null
+        val b = bytes.littleEndian()
+        if (b.u8(0) != VERSION || b.u8(1) != POWER || b.u8(3) != 0) return null
+        val flags = b.u8(2)
+        val fresh = flags and 4 != 0
+        val valid = flags and 1 != 0
+        val millivolts = b.u32(4)
+        if (flags and 7 != flags || (!fresh && flags != 0) || (!valid && millivolts != 0L)) return null
+        return PowerStatus(fresh, millivolts.takeIf { valid }, flags and 2 != 0)
     }
 
     private data class State(
@@ -99,6 +113,8 @@ object Ecp {
         return State(terrain, event, terrainValid != 0, assistEnabled != 0, validMask, u16(offset + 6))
     }
 }
+
+data class PowerStatus(val frameFresh: Boolean, val millivolts: Long?, val undervoltageLatched: Boolean)
 
 /** u32 fields are widened losslessly. Timestamp retains the u64 bit pattern in a Long. */
 data class Frame(
@@ -160,14 +176,13 @@ data class Config(
     val id: Int,
     val revision: Long,
     val supportedMask: Int,
-    /** Wire-reported only. This app has no parameter write operations. */
+    /** Wire-reported only; legacy/simulator metadata cannot authorize Runtime writes. */
     val writableMask: Int,
     val permissions: Int,
     val mismatch: Boolean,
     val values: List<Float>,
 ) {
     val readable: Boolean get() = permissions and Ecp.PERMISSION_READ != 0
-    val readOnly: Boolean get() = true
 
     fun validValue(index: Int): Float? {
         val value = values.getOrNull(index) ?: return null

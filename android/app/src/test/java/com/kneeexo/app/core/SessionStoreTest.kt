@@ -4,6 +4,20 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SessionStoreTest {
+    @Test fun powerReadsExpireAndNeverCrossDeviceSessions() {
+        val store = session()
+        val valid = byteArrayOf(1, 13, 5, 0, 0xC0.toByte(), 0x5D, 0, 0)
+        assertTrue(store.acceptRead(1, Ecp.POWER, valid, 50))
+        assertEquals(24_000L, store.power(2_249)?.millivolts)
+        assertNull(store.power(2_250))
+        assertTrue(store.acceptRead(1, Ecp.POWER, byteArrayOf(1, 13, 0, 0, 0, 0, 0, 0), 2_300))
+        assertNull(store.power(2_300)?.millivolts)
+        store.reset(2)
+        assertNull(store.power(2_301))
+        assertFalse(store.acceptRead(1, Ecp.POWER, valid, 2_302))
+        assertNull(store.power(2_302))
+    }
+
     @Test fun replaysPublishedMtu23And247FixturesAndChecksOrderAndDuplicate() {
         val mtu23 = (0..7).map { fixture("notify_23_$it") }
         val expected = Ecp.decodeFrame(Ecp.SYSTEM, fixture("system_status"))

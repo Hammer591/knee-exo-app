@@ -1,7 +1,10 @@
 package com.kneeexo.app
 
 import com.kneeexo.app.core.Config
+import com.kneeexo.app.core.ControlCapabilities
+import com.kneeexo.app.core.DeviceMode
 import com.kneeexo.app.core.Frame
+import com.kneeexo.app.core.PowerStatus
 
 enum class LinkPhase { IDLE, CONNECTING, DISCOVERING, CONNECTED, RETRYING, DISCONNECTED, ERROR }
 data class Peer(val name: String, val address: String, val rssi: Int)
@@ -21,6 +24,8 @@ data class ConsoleState(
     val telemetryFresh: Boolean = false,
     val systemDiagnosticsFresh: Boolean = false,
     val systemStatusFresh: Boolean = false,
+    val powerSupported: Boolean = false,
+    val power: PowerStatus? = null,
     val revision: Long? = null,
     val frames: Map<Int, Frame> = emptyMap(),
     val ages: Map<Int, Long> = emptyMap(),
@@ -32,6 +37,16 @@ data class ConsoleState(
     val demoScene: DemoScene = DemoScene.STANDBY,
     val runtime: RuntimeState? = null,
     val calibration: Calibration? = null,
+    val modeSupported: Boolean = false,
+    val deviceMode: DeviceMode? = null,
+    val controlCapabilities: ControlCapabilities? = null,
+    val controlBusy: Boolean = false,
+    val pendingMode: Int? = null,
+    val controlMessage: String? = null,
+    val canRequestAssist: Boolean = false,
+    val canRequestIdle: Boolean = false,
+    val canSubmitConfig: Boolean = false,
+    val controlReadEpoch: Long = 0L,
     val logs: List<String> = emptyList(),
 )
 
@@ -44,5 +59,7 @@ interface ConsoleActions {
     fun refresh()
     fun viewStream(id: Int?)
     fun setDemo(enabled: Boolean)
+    fun requestMode(session: Long, target: Int)
+    fun submitConfig(session: Long, revision: Long, readEpoch: Long, profile: Int, fields: Map<Int, String>)
     fun demoScene(scene: DemoScene)
 }

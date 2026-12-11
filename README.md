@@ -1,25 +1,29 @@
-# KneeEXO Android
+# KneeEXO Android 1.2 · 台架版
 
-KneeEXO 膝关节外骨骼的 Android 台架调试工作台。支持 BLE 扫描、单设备连接与切换、大腿/腰部/电机/助力遥测、两组只读配置及系统诊断。不开启电机输出、不启动标定、不写参数；唯一的 GATT 写入是通知订阅所需的 CCCD。
+KneeEXO 膝关节外骨骼的 Android 台架调试工作台。包名 `com.kneeexo.app`，版本 `1.2`（versionCode `3`），支持 Android 7.0（API 24）及以上。
 
-## 项目结构
+- 支持 BLE 扫描、单设备连接与切换、实时遥测、VBUS、配置读取和不访问 BLE 的离线演示。
+- 配套台架固件支持 Idle／助力模式请求，以 STM32 确认的实际模式为准。手机助力会话失联后由设备请求 Idle，重连不会自动恢复助力。
+- 支持在新鲜、无保护告警的确认 Idle 下编辑上升窗口的起止相位。按配置 revision 提交，收到 ACK 后回读两组核实。下降和其他未开放字段保持只读；旧固件保持兼容只读。
 
-| 路径 | 内容 |
-|---|---|
-| [`android/`](android/) | 可直接用 Android Studio 打开的 Kotlin / Jetpack Compose 工程（含 Gradle Wrapper） |
-| [`android/app/src/main/`](android/app/src/main/) | BLE 会话、ECP-V1 解码、页面、离线演示和必要资源 |
-| [`android/app/src/test/`](android/app/src/test/) | 协议测试向量，以及解析、过期、分片、会话切换与演示单元测试 |
-| [`docs/validation.md`](docs/validation.md) | 首版验证结果与待实机台架验收步骤 |
+**仅供无人穿戴、机械固定、驱动断电或硬件输出禁能的台架。** 真实 BLE、STM32 握手和物理输出尚未联调验收；不要将此版本用于穿戴或生产。
 
 ## 从源码构建
 
-支持 Android 7.0（API 24）及以上。安装 JDK 17、Android SDK Platform 35 和 Build Tools 35.0.0，Android Studio 打开 `android/`。也可使用命令行（Windows 使用 `gradlew.bat`）：
+安装 JDK 17、Android SDK Platform 35 和 Build Tools 35.0.0，用 Android Studio 打开 `android/`，或运行：
 
 ```sh
 cd android
 ./gradlew :app:assembleDebug :app:testDebugUnitTest :app:lintDebug
 ```
 
-调试 APK 生成于 `android/app/build/outputs/apk/debug/app-debug.apk`。完整构建说明、连接和离线演示步骤见 [`android/README.md`](android/README.md)。
+Windows 使用 `gradlew.bat`。APK 生成于 `android/app/build/outputs/apk/debug/app-debug.apk`。升级时必须使用与旧版相同的签名；签名不一致时需先备份所需数据，再卸载旧 APK。
 
-真实 BLE 台架联调仍待实机验证；验收时必须固定外骨骼，并保持电机驱动断电或硬件输出禁能。固件、完整交接包、采集原始数据、截图和构建产物不纳入本源码仓库。
+## 文档
+
+- [构建、安装、连接与离线演示](android/README.md)
+- [V2 BLE 台架协议](docs/ble-runtime-control.md)
+- [V2 构建和测试结果](docs/validation-v2.md) · [待实机验收清单](docs/bench-checklist.md)
+- [V1 历史验证记录](docs/validation.md)
+
+本仓库仅包含 Android 源码、所需资源与文档。固件、发布镜像、完整交接包、采集原始数据与构建产物独立交付。
